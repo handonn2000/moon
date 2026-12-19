@@ -722,8 +722,8 @@ impl ToastStack {
                             .color(Color::Default),
                     )
                     .when_some(body, |this, body| {
-                        let long_cli = kind == NoticeKind::AgentNeedsYou
-                            && body.chars().count() >= 80;
+                        let long_cli =
+                            kind == NoticeKind::AgentNeedsYou && body.chars().count() >= 80;
                         this.child(
                             div()
                                 .min_w_0()

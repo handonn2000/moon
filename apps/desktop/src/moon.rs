@@ -947,37 +947,9 @@ fn register_actions(
                 workspace.toggle_panel_focus::<TerminalPanel>(window, cx);
             },
         )
-        .register_action({
-            let app_state = app_state.clone();
-            move |_, _: &NewWindow, _, cx| {
-                open_new(
-                    Default::default(),
-                    app_state.clone(),
-                    cx,
-                    |workspace, window, cx| {
-                        cx.activate(true);
-                        // Create buffer synchronously to avoid flicker
-                        let project = workspace.project().clone();
-                        let buffer = project.update(cx, |project, cx| {
-                            project.create_local_buffer("", None, true, cx)
-                        });
-                        buffer.update(cx, |buffer, _| {
-                            buffer.set_content_language_detection_enabled(true);
-                        });
-                        let editor = cx.new(|cx| {
-                            Editor::for_buffer(buffer, Some(project), window, cx)
-                        });
-                        workspace.add_item_to_active_pane(
-                            Box::new(editor),
-                            None,
-                            true,
-                            window,
-                            cx,
-                        );
-                    },
-                )
-                .detach();
-            }
+        .register_action(|_, _: &NewWindow, _, cx| {
+            cx.activate(true);
+            cx.dispatch_action(&moon_actions::workspace::OpenHome);
         })
         .register_action({
             move |workspace, _: &CloseProject, window, cx| {

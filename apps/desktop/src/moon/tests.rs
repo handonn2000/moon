@@ -1006,6 +1006,20 @@ async fn panel_contribution_can_be_reloaded_in_an_existing_workspace(cx: &mut Te
 }
 
 #[gpui::test]
+async fn test_new_window_without_a_project_opens_home(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.update(|cx| {
+        plugin_home::init(cx);
+        cx.dispatch_action(&NewWindow);
+    });
+    cx.run_until_parked();
+
+    let windows = cx.update(|cx| cx.windows());
+    assert_eq!(windows.len(), 1);
+    assert!(windows[0].downcast::<plugin_home::Home>().is_some());
+}
+
+#[gpui::test]
 async fn test_new_empty_workspace(cx: &mut TestAppContext) {
     let app_state = init_test(cx);
     cx.update(|cx| {
@@ -3133,7 +3147,6 @@ async fn test_action_namespaces(cx: &mut gpui::TestAppContext) {
             "keymap_editor",
             "keystroke_input",
             "language_selector",
-            "welcome",
             "line_ending_selector",
             "kernel_inspector",
             "lsp_command_selector",

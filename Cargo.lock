@@ -9791,6 +9791,9 @@ version = "0.1.0"
 dependencies = [
  "agent_harness",
  "agent_spi",
+ "chrono",
+ "fs",
+ "git",
  "gpui",
  "menu",
  "moon_actions",

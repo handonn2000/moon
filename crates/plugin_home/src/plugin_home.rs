@@ -1,11 +1,18 @@
-use std::path::PathBuf;
+pub mod scene;
 
-use agent_spi::SessionSummary;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use agent_spi::{AgentProfileId, ProviderAvailability, SessionSummary};
+use chrono::{DateTime, Utc};
+use fs::Fs;
 use gpui::{
     Action, App, Context, FocusHandle, Focusable, IntoElement, KeyContext, Render, SharedString,
-    Task, TaskExt, Window,
+    Subscription, Task, TaskExt, WeakEntity, Window,
 };
-use ui::{AgentAvatar, AgentAvatarSize, AgentAvatarState, prelude::*};
+use ui::prelude::*;
+
+use crate::scene::{AgentStatus, HomeAgent, HomeEvent, HomeProject, HomeScene};
 
 pub fn init(cx: &mut App) {
     cx.on_action(|_: &moon_actions::workspace::OpenHome, cx| open_home(cx));
@@ -40,32 +47,34 @@ pub struct Home {
     projects: Vec<RecentProject>,
     selected: usize,
     _recent_task: Option<Task<()>>,
-    welcome_back: Vec<String>,
-    _provider_subscription: Option<agent_harness::probe::ProviderStatusSubscription>,
+    _provider_subscription: Option<Subscription>,
 }
 
 struct RecentProject {
-    label: SharedString,
+    name: SharedString,
     paths: Vec<PathBuf>,
+    opened_at: DateTime<Utc>,
+    branch: Option<SharedString>,
 }
 
 impl Home {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
-        let provider_subscription = match agent_harness::probe::subscribe_provider_status(cx) {
-            Ok(subscription) => Some(subscription),
-            Err(error) => {
-                zlog::error!("home could not subscribe to provider status: {error}");
-                None
-            }
-        };
+        let provider_subscription =
+            match agent_harness::probe::observe_provider_status_in(window, cx, |_, cx| cx.notify())
+            {
+                Ok(subscription) => Some(subscription),
+                Err(error) => {
+                    zlog::error!("home could not subscribe to provider status: {error}");
+                    None
+                }
+            };
         let mut home = Self {
             focus_handle,
             projects: Vec::new(),
             selected: 0,
             _recent_task: None,
-            welcome_back: welcome_back_lines(&session_summaries(cx)),
             _provider_subscription: provider_subscription,
         };
         home.refresh_projects(cx);
@@ -79,39 +88,64 @@ impl Home {
         let fs = app_state.fs.clone();
         let database = workspace::WorkspaceDb::global(cx);
         self._recent_task = Some(cx.spawn(async move |this, cx| {
-            let loaded = match database.recent_project_workspaces(fs.as_ref()).await {
-                Ok(recent) => recent
-                    .into_iter()
-                    // open_paths uses local paths and cannot reconnect to a remote host.
-                    .filter(|entry| {
-                        matches!(
-                            entry.location,
-                            workspace::SerializedWorkspaceLocation::Local
-                        )
-                    })
-                    .map(|workspace| {
-                        let paths: Vec<PathBuf> =
-                            workspace.paths.ordered_paths().cloned().collect();
-                        let label = paths
-                            .first()
-                            .map(|path| path.display().to_string())
-                            .unwrap_or_else(|| "Untitled".to_string());
-                        RecentProject {
-                            label: label.into(),
-                            paths,
-                        }
-                    })
-                    .collect(),
-                Err(error) => {
-                    zlog::error!("failed to load recent projects: {error}");
-                    Vec::new()
-                }
-            };
+            let mut loaded: Vec<RecentProject> =
+                match database.recent_project_workspaces(fs.as_ref()).await {
+                    Ok(recent) => recent
+                        .into_iter()
+                        // open_paths uses local paths and cannot reconnect to a remote host.
+                        .filter(|entry| {
+                            matches!(
+                                entry.location,
+                                workspace::SerializedWorkspaceLocation::Local
+                            )
+                        })
+                        .map(|workspace| {
+                            let paths: Vec<PathBuf> =
+                                workspace.paths.ordered_paths().cloned().collect();
+                            let name = paths
+                                .first()
+                                .map(|path| project_name(path))
+                                .unwrap_or_else(|| "Untitled".to_string());
+                            RecentProject {
+                                name: name.into(),
+                                paths,
+                                opened_at: workspace.timestamp,
+                                branch: None,
+                            }
+                        })
+                        .collect(),
+                    Err(error) => {
+                        zlog::error!("failed to load recent projects: {error}");
+                        Vec::new()
+                    }
+                };
+            loaded.sort_by_key(|project| std::cmp::Reverse(project.opened_at));
+            let roots: Vec<Option<PathBuf>> = loaded
+                .iter()
+                .map(|project| project.paths.first().cloned())
+                .collect();
             if let Err(error) = this.update(cx, |home, cx| {
                 home.projects = loaded;
+                home.selected = 0;
                 cx.notify();
             }) {
                 zlog::error!("home closed before recent projects loaded: {error}");
+                return;
+            }
+            let mut branches = Vec::with_capacity(roots.len());
+            for root in roots {
+                branches.push(match root {
+                    Some(root) => current_branch(fs.as_ref(), &root).await,
+                    None => None,
+                });
+            }
+            if let Err(error) = this.update(cx, |home, cx| {
+                for (project, branch) in home.projects.iter_mut().zip(branches) {
+                    project.branch = branch.map(SharedString::from);
+                }
+                cx.notify();
+            }) {
+                zlog::error!("home closed before project branches loaded: {error}");
             }
         }));
     }
@@ -128,6 +162,104 @@ impl Home {
         workspace::open_paths(&paths, app_state, workspace::OpenOptions::default(), cx)
             .detach_and_log_err(cx);
     }
+
+    fn handle_event(&mut self, event: HomeEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            HomeEvent::Open(index) => {
+                self.selected = index;
+                self.confirm(cx);
+            }
+            HomeEvent::OpenFolder => {
+                window.dispatch_action(workspace::Open::default().boxed_clone(), cx);
+            }
+            HomeEvent::CloneRepository => {
+                // Clone is a workspace action, and Home is a window of its own.
+                let Some(app_state) = workspace::AppState::try_global(cx) else {
+                    zlog::error!("home could not clone a repository without app state");
+                    return;
+                };
+                workspace::open_new(
+                    workspace::OpenOptions::default(),
+                    app_state,
+                    cx,
+                    |_, window, cx| window.dispatch_action(git::Clone.boxed_clone(), cx),
+                )
+                .detach_and_log_err(cx);
+            }
+            HomeEvent::NewFile => {
+                window.dispatch_action(workspace::NewFile.boxed_clone(), cx);
+            }
+            HomeEvent::ImportSettings => {
+                window.dispatch_action(workspace::welcome::ConfigureEditor.boxed_clone(), cx);
+            }
+        }
+    }
+
+    fn scene(&self, window: &Window, cx: &mut Context<Self>) -> HomeScene {
+        let now = Utc::now();
+        let pending_review = pending_review_total(&session_summaries(cx));
+        let projects = self
+            .projects
+            .iter()
+            .enumerate()
+            .map(|(index, project)| HomeProject {
+                name: project.name.clone(),
+                branch: project.branch.clone(),
+                opened_ago: (now - project.opened_at).to_std().unwrap_or_default(),
+                // Sessions do not record their project, so the review waits on the project
+                // reopened last.
+                pending_review: if index == 0 { pending_review } else { 0 },
+            })
+            .collect();
+        let shortcut =
+            |action: &dyn Action| ui::text_for_action(action, window, cx).map(SharedString::from);
+        HomeScene {
+            selected: self.selected,
+            open_folder_shortcut: shortcut(&workspace::Open::default()),
+            home_shortcut: shortcut(&moon_actions::workspace::OpenHome),
+            on_event: Some(event_handler(cx.weak_entity())),
+            ..HomeScene::new(projects, home_agents(cx))
+        }
+    }
+}
+
+fn event_handler(home: WeakEntity<Home>) -> scene::EventHandler {
+    Rc::new(move |event, window, cx| {
+        let event = event.clone();
+        if let Err(error) = home.update(cx, |home, cx| home.handle_event(event, window, cx)) {
+            zlog::error!("home closed before it handled a click: {error}");
+        }
+    })
+}
+
+/// Reads the checked-out branch from `.git/HEAD`, following a worktree's `.git` file.
+async fn current_branch(fs: &dyn Fs, root: &Path) -> Option<String> {
+    let dot_git = root.join(".git");
+    let head = match fs.load(&dot_git.join("HEAD")).await {
+        Ok(head) => head,
+        Err(_) => {
+            let pointer = fs.load(&dot_git).await.ok()?;
+            let git_dir = pointer.trim().strip_prefix("gitdir:")?.trim();
+            let git_dir = root.join(git_dir);
+            fs.load(&git_dir.join("HEAD")).await.ok()?
+        }
+    };
+    branch_from_head(&head)
+}
+
+pub fn branch_from_head(head: &str) -> Option<String> {
+    let head = head.trim();
+    if let Some(reference) = head.strip_prefix("ref:") {
+        let reference = reference.trim();
+        return Some(
+            reference
+                .strip_prefix("refs/heads/")
+                .unwrap_or(reference)
+                .to_string(),
+        );
+    }
+    let is_commit = head.len() >= 7 && head.chars().all(|character| character.is_ascii_hexdigit());
+    is_commit.then(|| head.chars().take(7).collect())
 }
 
 fn session_summaries(cx: &App) -> Vec<SessionSummary> {
@@ -136,38 +268,41 @@ fn session_summaries(cx: &App) -> Vec<SessionSummary> {
         .unwrap_or_default()
 }
 
-pub fn greeting(hour: u32) -> &'static str {
-    match hour {
-        5..=11 => "Good morning",
-        12..=16 => "Good afternoon",
-        17..=21 => "Good evening",
-        _ => "Late night",
-    }
-}
-
-pub fn welcome_back_lines(sessions: &[SessionSummary]) -> Vec<String> {
-    let mut counts: Vec<(String, usize)> = Vec::new();
-    for session in sessions {
-        if !session.finished_while_away {
-            continue;
-        }
-        let name = provider_label(session.provider.as_str());
-        if let Some((_, count)) = counts.iter_mut().find(|(existing, _)| existing == &name) {
-            *count += 1;
-        } else {
-            counts.push((name, 1));
-        }
-    }
-    counts
+fn home_agents(cx: &App) -> Vec<HomeAgent> {
+    let Some(source) = agent_spi::provider_status(cx) else {
+        return Vec::new();
+    };
+    source
+        .all()
         .into_iter()
-        .map(|(name, count)| {
-            let tasks = if count == 1 { "task" } else { "tasks" };
-            format!("Welcome back. {name} finished {count} {tasks}.")
-        })
+        .filter_map(|(id, availability)| home_agent(&id, &availability))
         .collect()
 }
 
-fn provider_label(id: &str) -> String {
+pub fn home_agent(id: &AgentProfileId, availability: &ProviderAvailability) -> Option<HomeAgent> {
+    let status = match availability {
+        ProviderAvailability::Ready { .. } => AgentStatus::Ready,
+        ProviderAvailability::Detecting | ProviderAvailability::CheckingVersion => {
+            AgentStatus::Detecting
+        }
+        ProviderAvailability::NeedsAuth { .. } => AgentStatus::SignIn,
+        ProviderAvailability::NeedsKey => AgentStatus::NeedsKey,
+        ProviderAvailability::Outdated { .. } => AgentStatus::Outdated,
+        ProviderAvailability::NotInstalled { .. } => AgentStatus::NotInstalled,
+        ProviderAvailability::Error { .. } => AgentStatus::Failed,
+        // The person turned this agent away during onboarding.
+        ProviderAvailability::Skipped => return None,
+    };
+    let id = id.as_str();
+    Some(HomeAgent {
+        id: SharedString::from(id.to_string()),
+        name: SharedString::from(provider_label(id).to_string()),
+        icon: provider_icon(id),
+        status,
+    })
+}
+
+pub fn provider_label(id: &str) -> &str {
     match id {
         "claude-code" => "Claude Code",
         "codex" => "Codex",
@@ -177,22 +312,9 @@ fn provider_label(id: &str) -> String {
         "dsh-native" => "DeepSeek",
         other => other,
     }
-    .to_string()
 }
 
-pub fn pending_review_total(sessions: &[SessionSummary]) -> usize {
-    sessions.iter().map(|session| session.pending_review).sum()
-}
-
-fn project_name(label: &str) -> String {
-    std::path::Path::new(label)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(label)
-        .to_string()
-}
-
-fn provider_icon(id: &str) -> IconName {
+pub fn provider_icon(id: &str) -> IconName {
     match id {
         "claude-code" => IconName::AgentClaude,
         "codex" => IconName::AgentCodex,
@@ -204,10 +326,15 @@ fn provider_icon(id: &str) -> IconName {
     }
 }
 
-pub fn star_point(index: usize) -> (f32, f32) {
-    let angle = index as f32 * 2.399_963;
-    let radius = 12.0 + (index as f32 * 7.0);
-    (radius * angle.cos(), radius * angle.sin())
+pub fn pending_review_total(sessions: &[SessionSummary]) -> usize {
+    sessions.iter().map(|session| session.pending_review).sum()
+}
+
+fn project_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| path.display().to_string())
 }
 
 impl Focusable for Home {
@@ -217,96 +344,8 @@ impl Focusable for Home {
 }
 
 impl Render for Home {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let sessions = session_summaries(cx);
-        let pending = pending_review_total(&sessions);
-        let star_count = self.projects.len().min(8);
-        let selected_name = self
-            .projects
-            .get(self.selected)
-            .map(|project| project_name(&project.label))
-            .unwrap_or_else(|| "a project".to_string());
-        let moon = cx.theme().moon().clone();
-        let muted = cx.theme().colors().text_muted;
-        let panel = cx.theme().colors().surface_background;
-        let elevated = cx.theme().colors().elevated_surface_background;
-
-        let mut sky = div()
-            .id("home-constellation")
-            .relative()
-            .h(px(300.))
-            .w_full()
-            .rounded_lg()
-            .bg(panel);
-        for index in 0..star_count {
-            let (x, y) = star_point(index);
-            let recent = index == 0;
-            let selected = index == self.selected;
-            let diameter = if recent || selected { 12.0 } else { 8.0 };
-            let color = if recent || selected {
-                moon.accent_human
-            } else {
-                muted
-            };
-            let name = project_name(&self.projects[index].label);
-            sky =
-                sky.child(
-                    h_flex()
-                        .id(SharedString::from(format!("home-star-{index}")))
-                        .absolute()
-                        .left(px(180. + x * 3.2))
-                        .top(px(130. + y * 1.6))
-                        .gap_2()
-                        .items_center()
-                        .when(selected, |row| {
-                            row.px_2().py_1().rounded_md().bg(elevated).shadow(vec![
-                                gpui::BoxShadow {
-                                    color: moon.focus_glow,
-                                    offset: gpui::point(px(0.), px(0.)),
-                                    blur_radius: px(8.),
-                                    spread_radius: px(0.),
-                                    inset: false,
-                                },
-                            ])
-                        })
-                        .child(div().size(px(diameter)).rounded_full().bg(color).when(
-                            recent,
-                            |star| {
-                                star.shadow(vec![gpui::BoxShadow {
-                                    color: moon.focus_glow,
-                                    offset: gpui::point(px(0.), px(0.)),
-                                    blur_radius: px(8.),
-                                    spread_radius: px(0.),
-                                    inset: false,
-                                }])
-                            },
-                        ))
-                        .child(Label::new(name))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.selected = index;
-                            this.confirm(cx);
-                        })),
-                );
-        }
-
-        let recent_list = v_flex()
-            .gap_1()
-            .children(self.projects.iter().enumerate().map(|(index, project)| {
-                let selected = index == self.selected;
-                let name = project_name(&project.label);
-                div()
-                    .id(SharedString::from(format!("home-recent-{index}")))
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .when(selected, |row| row.bg(elevated))
-                    .child(Label::new(name))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.selected = index;
-                        this.confirm(cx);
-                    }))
-            }));
-
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let scene = self.scene(window, cx);
         div()
             .key_context({
                 let mut context = KeyContext::new_with_defaults();
@@ -315,7 +354,6 @@ impl Render for Home {
             })
             .track_focus(&self.focus_handle)
             .size_full()
-            .bg(cx.theme().colors().editor_background)
             .on_action(cx.listener(|this, _: &menu::SelectNext, _, cx| {
                 if this.projects.is_empty() {
                     return;
@@ -331,123 +369,7 @@ impl Render for Home {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &menu::Confirm, _, cx| this.confirm(cx)))
-            .child(
-                h_flex()
-                    .size_full()
-                    .items_start()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .h_full()
-                            .p(px(56.))
-                            .gap_4()
-                            .child(
-                                h_flex().flex_wrap().child(
-                                    DisplayText::new("The sky is where you left it.")
-                                        .size(DisplaySize::Large),
-                                ),
-                            )
-                            .child(
-                                Label::new(format!(
-                                    "Reopen {selected_name} · {} agents idle · ↵",
-                                    sessions.len()
-                                ))
-                                .color(Color::Muted),
-                            )
-                            .children(
-                                self.welcome_back
-                                    .iter()
-                                    .cloned()
-                                    .map(|line| Label::new(line).color(Color::Muted)),
-                            )
-                            .child(sky)
-                            .when(pending > 0, |column| {
-                                column.child(
-                                    Button::new(
-                                        "home-pending-review",
-                                        format!("{pending} to review"),
-                                    )
-                                    .style(ButtonStyle::Secondary)
-                                    .on_click(
-                                        |_, window, cx| {
-                                            window.dispatch_action(
-                                                moon_actions::agent_review::OpenReview {
-                                                    session_id: None,
-                                                }
-                                                .boxed_clone(),
-                                                cx,
-                                            );
-                                        },
-                                    ),
-                                )
-                            })
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(
-                                        Button::new(
-                                            "home-reopen",
-                                            format!("Reopen {selected_name}"),
-                                        )
-                                        .style(ButtonStyle::PrimaryHuman)
-                                        .on_click(cx.listener(|this, _, _, cx| this.confirm(cx))),
-                                    )
-                                    .child(
-                                        Button::new("home-open-folder", "Open folder")
-                                            .style(ButtonStyle::Secondary)
-                                            .on_click(|_, window, cx| {
-                                                window.dispatch_action(
-                                                    workspace::Open::default().boxed_clone(),
-                                                    cx,
-                                                );
-                                            }),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .w(px(360.))
-                            .h_full()
-                            .p(px(28.))
-                            .gap_2()
-                            .bg(panel)
-                            .child(
-                                Label::new("RECENT")
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted),
-                            )
-                            .child(recent_list)
-                            .child(
-                                Label::new("AGENTS")
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted),
-                            )
-                            .children(sessions.iter().map(|session| {
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(
-                                        AgentAvatar::new(
-                                            SharedString::from(session.handle.0.to_string()),
-                                            provider_label(session.provider.as_str()),
-                                        )
-                                        .size(AgentAvatarSize::List20)
-                                        .state(AgentAvatarState::Idle)
-                                        .provider_icon(provider_icon(session.provider.as_str())),
-                                    )
-                                    .child(Label::new(provider_label(session.provider.as_str())))
-                                    .child(
-                                        Label::new(if session.pending_review > 0 {
-                                            format!("{} to review", session.pending_review)
-                                        } else {
-                                            "Ready".to_string()
-                                        })
-                                        .color(Color::Muted)
-                                        .size(LabelSize::Small),
-                                    )
-                            })),
-                    ),
-            )
+            .child(scene)
     }
 }
 
@@ -481,63 +403,63 @@ mod tests {
     }
 
     #[test]
-    fn greeting_follows_the_local_hour() {
-        assert_eq!(greeting(5), "Good morning");
-        assert_eq!(greeting(11), "Good morning");
-        assert_eq!(greeting(12), "Good afternoon");
-        assert_eq!(greeting(16), "Good afternoon");
-        assert_eq!(greeting(17), "Good evening");
-        assert_eq!(greeting(21), "Good evening");
-        assert_eq!(greeting(22), "Late night");
-        assert_eq!(greeting(3), "Late night");
-    }
-
-    #[test]
-    fn welcome_back_counts_only_work_finished_while_away() {
-        assert!(welcome_back_lines(&[]).is_empty());
-        let quiet = summary("codex", false);
-        assert!(welcome_back_lines(&[quiet]).is_empty());
-        let lines = welcome_back_lines(&[
-            summary("codex", true),
-            summary("codex", true),
-            summary("claude-code", true),
-            summary("grok", false),
-        ]);
-        assert_eq!(
-            lines,
-            [
-                "Welcome back. Codex finished 2 tasks.",
-                "Welcome back. Claude Code finished 1 task.",
-            ]
-        );
-    }
-
-    #[test]
     fn pending_review_total_hides_a_zero_badge() {
         assert_eq!(pending_review_total(&[]), 0);
-        let mut quiet = summary("codex", false);
-        quiet.pending_review = 0;
+        let quiet = summary("codex", 0);
         assert_eq!(pending_review_total(&[quiet]), 0);
-        let mut waiting = summary("claude-code", false);
-        waiting.pending_review = 2;
-        let other = summary("grok", true);
+        let waiting = summary("claude-code", 2);
+        let other = summary("grok", 0);
         assert_eq!(pending_review_total(&[waiting, other]), 2);
     }
 
     #[test]
-    fn star_points_are_stable() {
-        assert_eq!(star_point(2), star_point(2));
-        assert_ne!(star_point(0), star_point(1));
+    fn branch_comes_from_head() {
+        assert_eq!(
+            branch_from_head("ref: refs/heads/main\n").as_deref(),
+            Some("main")
+        );
+        assert_eq!(
+            branch_from_head("ref: refs/heads/moon/phase-3-home").as_deref(),
+            Some("moon/phase-3-home")
+        );
+        assert_eq!(
+            branch_from_head("d5cec2512ab0c9f3e4a1b2c3d4e5f60718293a4b\n").as_deref(),
+            Some("d5cec25")
+        );
+        assert_eq!(branch_from_head(""), None);
+        assert_eq!(branch_from_head("not a head"), None);
     }
 
-    fn summary(provider: &str, finished_while_away: bool) -> SessionSummary {
+    #[test]
+    fn agent_rows_follow_real_provider_status() {
+        let agent = |availability| home_agent(&AgentProfileId::new("antigravity"), &availability);
+        let ready = agent(ProviderAvailability::Ready {
+            version: None,
+            account_masked: None,
+        });
+        assert_eq!(ready.map(|agent| agent.status), Some(AgentStatus::Ready));
+        let sign_in = agent(ProviderAvailability::NeedsAuth {
+            login_command: None,
+        });
+        assert_eq!(
+            sign_in.as_ref().map(|agent| agent.status),
+            Some(AgentStatus::SignIn)
+        );
+        assert_eq!(
+            sign_in.map(|agent| agent.status.avatar_state()),
+            Some(ui::AgentAvatarState::NeedsYou)
+        );
+        assert_eq!(agent(ProviderAvailability::Skipped), None);
+    }
+
+    fn summary(provider: &str, pending_review: usize) -> SessionSummary {
         SessionSummary {
             handle: SessionHandle(SharedString::from(provider)),
             provider: AgentProfileId::new(provider),
             title: "session".into(),
             phase: SessionPhase::Ready,
-            pending_review: 0,
-            finished_while_away,
+            pending_review,
+            finished_while_away: false,
         }
     }
 }

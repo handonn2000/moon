@@ -476,6 +476,38 @@ impl KeyIcon {
     }
 }
 
+/// A Moon keycap (`m-kbd`) showing a literal shortcut such as `⌘O` inside running text.
+#[derive(IntoElement)]
+pub struct Kbd {
+    keys: SharedString,
+}
+
+impl Kbd {
+    pub fn new(keys: impl Into<SharedString>) -> Self {
+        Self { keys: keys.into() }
+    }
+}
+
+impl RenderOnce for Kbd {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let colors = cx.theme().colors();
+        h_flex()
+            .flex_none()
+            .h(px(18.))
+            .px(px(5.))
+            .rounded(px(4.))
+            .bg(cx.theme().moon().surface_sunken)
+            .border_1()
+            .border_color(colors.border)
+            .font_family(SharedString::new_static("Geist Mono"))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_size(px(11.))
+            .line_height(px(16.))
+            .text_color(colors.text_muted)
+            .child(self.keys)
+    }
+}
+
 /// Returns a textual representation of the key binding for the given [`Action`].
 pub fn text_for_action(action: &dyn Action, window: &Window, cx: &App) -> Option<String> {
     let key_binding = window.highest_precedence_binding_for_action(action)?;

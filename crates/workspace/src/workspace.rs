@@ -14049,6 +14049,35 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_find_pane_after_splitting_a_maximized_pane(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+
+        split_pane(cx, &workspace);
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_editor_zoom(&ToggleEditorZoom, window, cx);
+            assert!(workspace.is_pane_maximized());
+        });
+        split_pane(cx, &workspace);
+        cx.run_until_parked();
+
+        workspace.update_in(cx, |workspace, _window, cx| {
+            for direction in [
+                SplitDirection::Up,
+                SplitDirection::Down,
+                SplitDirection::Left,
+                SplitDirection::Right,
+            ] {
+                workspace.find_pane_in_direction(direction, cx);
+            }
+        });
+    }
+
+    #[gpui::test]
     async fn test_toggle_editor_zoom(cx: &mut TestAppContext) {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());

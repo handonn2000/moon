@@ -571,6 +571,13 @@ impl PaneAxis {
     fn insert_pane(&mut self, idx: usize, new_pane: &Entity<Pane>) {
         self.members.insert(idx, Member::Pane(new_pane.clone()));
         *self.flexes.lock() = vec![1.; self.members.len()];
+        // Bounds are only refreshed on paint, and a zoomed pane hides this axis, so a split
+        // made while zoomed must keep the list the same length as the members.
+        let mut bounding_boxes = self.bounding_boxes.lock();
+        if idx <= bounding_boxes.len() {
+            bounding_boxes.insert(idx, None);
+        }
+        bounding_boxes.resize(self.members.len(), None);
     }
 
     fn find_pane_at_border(&self, direction: SplitDirection) -> Option<&Entity<Pane>> {
@@ -616,6 +623,11 @@ impl PaneAxis {
             if let Some(idx) = remove_member {
                 self.members.remove(idx);
                 *self.flexes.lock() = vec![1.; self.members.len()];
+                let mut bounding_boxes = self.bounding_boxes.lock();
+                if idx < bounding_boxes.len() {
+                    bounding_boxes.remove(idx);
+                }
+                bounding_boxes.resize(self.members.len(), None);
             }
 
             if self.members.len() == 1 {

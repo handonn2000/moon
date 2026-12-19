@@ -356,7 +356,53 @@ static VISUAL_CARDS: &[VisualCard] = &[
             },
         ],
     },
+    VisualCard {
+        name: "Home",
+        full_bleed: true,
+        reduce_motion: true,
+        cells: &[
+            VisualCell {
+                id: "default",
+                width: HOME_CELL_WIDTH,
+                height: HOME_CELL_HEIGHT,
+                render: render_home_default,
+            },
+            VisualCell {
+                id: "empty",
+                width: HOME_CELL_WIDTH,
+                height: HOME_CELL_HEIGHT,
+                render: render_home_empty,
+            },
+        ],
+    },
+    VisualCard {
+        name: "EmptyState",
+        full_bleed: false,
+        reduce_motion: true,
+        cells: &[
+            VisualCell {
+                id: "search-idle",
+                width: EMPTY_STATE_CELL_WIDTH,
+                height: EMPTY_STATE_CELL_HEIGHT,
+                render: render_empty_state_search_idle,
+            },
+            VisualCell {
+                id: "git-clean",
+                width: EMPTY_STATE_CELL_WIDTH,
+                height: EMPTY_STATE_CELL_HEIGHT,
+                render: render_empty_state_git_clean,
+            },
+        ],
+    },
 ];
+
+/// The Home card frame (1200×620).
+const HOME_CELL_WIDTH: f32 = 1200.0;
+const HOME_CELL_HEIGHT: f32 = 620.0;
+
+/// One EmptyState card block (420×260) plus the 16px card padding on each side.
+const EMPTY_STATE_CELL_WIDTH: f32 = 452.0;
+const EMPTY_STATE_CELL_HEIGHT: f32 = 292.0;
 
 /// The splash window size from `moon_splash`.
 const SPLASH_CELL_WIDTH: f32 = 560.0;
@@ -690,6 +736,113 @@ fn render_onboarding_first_light(
         ..onboarding_scene(onboarding::OnboardingStep::FirstLight)
     }
     .into_any_element()
+}
+
+fn home_scene(projects: Vec<plugin_home::scene::HomeProject>) -> plugin_home::scene::HomeScene {
+    use plugin_home::scene::{AgentStatus, HomeAgent, HomeScene};
+    let agent = |id: &'static str, status| HomeAgent {
+        id: id.into(),
+        name: plugin_home::provider_label(id).to_string().into(),
+        icon: plugin_home::provider_icon(id),
+        status,
+    };
+    HomeScene {
+        open_folder_shortcut: Some("⌘O".into()),
+        home_shortcut: Some("⌥⌘O".into()),
+        ..HomeScene::new(
+            projects,
+            vec![
+                agent("claude-code", AgentStatus::Ready),
+                agent("codex", AgentStatus::Ready),
+                agent("antigravity", AgentStatus::SignIn),
+                agent("grok", AgentStatus::Ready),
+            ],
+        )
+    }
+}
+
+fn render_home_default(_window: &mut gpui::Window, _cx: &mut gpui::App) -> gpui::AnyElement {
+    use gpui::IntoElement as _;
+    use plugin_home::scene::HomeProject;
+    use std::time::Duration;
+    const DAY: u64 = 24 * 60 * 60;
+    let project =
+        |name: &'static str, branch: Option<&'static str>, ago: u64, review| HomeProject {
+            name: name.into(),
+            branch: branch.map(Into::into),
+            opened_ago: Duration::from_secs(ago),
+            pending_review: review,
+        };
+    home_scene(vec![
+        project("moon-core", Some("main"), 12 * 60, 2),
+        project("gpui-sandbox", Some("main"), DAY, 0),
+        project("tide-server", None, 2 * DAY, 0),
+        project("dotfiles", None, 7 * DAY, 0),
+        project("moon.dev", None, 21 * DAY, 0),
+    ])
+    .into_any_element()
+}
+
+fn render_home_empty(_window: &mut gpui::Window, _cx: &mut gpui::App) -> gpui::AnyElement {
+    use gpui::IntoElement as _;
+    home_scene(Vec::new()).into_any_element()
+}
+
+fn empty_state_block(state: ui::EmptyState, cx: &gpui::App) -> gpui::AnyElement {
+    use ui::prelude::*;
+    div()
+        .w(px(420.0))
+        .h(px(260.0))
+        .rounded(px(10.0))
+        .bg(cx.theme().moon().surface_panel)
+        .child(state)
+        .into_any_element()
+}
+
+fn render_empty_state_search_idle(
+    _window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) -> gpui::AnyElement {
+    use ui::{EmptyState, EmptyStateIllustration, Kbd, prelude::*};
+    empty_state_block(
+        EmptyState::new("A clear sky.")
+            .illustration(EmptyStateIllustration::Horizon)
+            .subtitle_element(
+                h_flex()
+                    .gap(px(4.0))
+                    .items_center()
+                    .child("Type to search 1,204 files ·")
+                    .child(Kbd::new("⌘⇧F")),
+            ),
+        cx,
+    )
+}
+
+fn render_empty_state_git_clean(
+    _window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) -> gpui::AnyElement {
+    use ui::{EmptyState, EmptyStateIllustration, prelude::*};
+    empty_state_block(
+        EmptyState::new("Still waters.")
+            .illustration(EmptyStateIllustration::Waves)
+            .subtitle_element(
+                h_flex()
+                    .child("No changes since last commit on ")
+                    .child(
+                        div()
+                            .font_family(SharedString::new_static("Geist Mono"))
+                            .child("main"),
+                    )
+                    .child("."),
+            )
+            .action(
+                Button::new("empty_state_view_history", "View history")
+                    .style(ButtonStyle::Subtle)
+                    .color(Color::Muted),
+            ),
+        cx,
+    )
 }
 
 fn render_splash_settled(_window: &mut gpui::Window, _cx: &mut gpui::App) -> gpui::AnyElement {

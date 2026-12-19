@@ -453,7 +453,6 @@ pub struct Pane {
     diagnostic_summary_update: Task<()>,
     /// If a certain project item wants to get recreated with specific data, it can persist its data before the recreation here.
     pub project_item_restoration_data: HashMap<ProjectItemKind, Box<dyn Any + Send>>,
-    welcome_page: Option<Entity<crate::welcome::WelcomePage>>,
 
     pub in_center_group: bool,
 }
@@ -628,7 +627,6 @@ impl Pane {
             focus_follows_mouse: WorkspaceSettings::get_global(cx).focus_follows_mouse,
             diagnostic_summary_update: Task::ready(()),
             project_item_restoration_data: HashMap::default(),
-            welcome_page: None,
             in_center_group: false,
         }
     }
@@ -717,12 +715,6 @@ impl Pane {
             {
                 self.last_focus_handle_by_item
                     .insert(active_item.item_id(), focused.downgrade());
-            }
-        } else if self.should_display_welcome_page
-            && let Some(welcome_page) = self.welcome_page.as_ref()
-        {
-            if self.focus_handle.is_focused(window) {
-                welcome_page.read(cx).focus_handle(cx).focus(window, cx);
             }
         }
     }
@@ -4807,15 +4799,7 @@ impl Render for Pane {
                             } else if has_worktrees || !self.should_display_welcome_page {
                                 placeholder
                             } else {
-                                if self.welcome_page.is_none() {
-                                    let workspace = self.workspace.clone();
-                                    self.welcome_page = Some(cx.new(|cx| {
-                                        crate::welcome::WelcomePage::new(
-                                            workspace, true, window, cx,
-                                        )
-                                    }));
-                                }
-                                placeholder.child(self.welcome_page.clone().unwrap())
+                                placeholder.child(Self::render_no_project_state())
                             }
                         }
                         .focus_follows_mouse(self.focus_follows_mouse, cx)
@@ -4903,6 +4887,20 @@ impl Render for Pane {
 }
 
 impl Pane {
+    /// A center pane in a window without a project. New windows open Home instead,
+    /// so this only shows when every folder was removed from a workspace.
+    fn render_no_project_state() -> impl IntoElement {
+        ui::EmptyState::new("An empty sky")
+            .subtitle("Open a folder to place your first star. ⌘O")
+            .action(
+                ui::Button::new("pane-no-project-open-folder", "Open folder")
+                    .style(ui::ButtonStyle::Secondary)
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(crate::Open::default().boxed_clone(), cx);
+                    }),
+            )
+    }
+
     fn render_empty_project_state(&self, project: &Entity<Project>, cx: &App) -> impl IntoElement {
         let project_name = project
             .read(cx)

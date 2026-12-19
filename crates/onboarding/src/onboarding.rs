@@ -13,7 +13,6 @@ use ui::prelude::*;
 
 use moon_actions::OpenOnboarding;
 pub use workspace::welcome::ShowWelcome;
-use workspace::welcome::WelcomePage;
 use workspace::{
     AppState, Workspace, WorkspaceId,
     item::{Item, ItemEvent},
@@ -138,7 +137,6 @@ pub fn init(cx: &mut App) {
     base_keymap_picker::init(cx);
 
     register_serializable_item::<Onboarding>(cx);
-    register_serializable_item::<WelcomePage>(cx);
 }
 
 fn open_onboarding_page(cx: &mut App) {

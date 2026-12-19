@@ -2,10 +2,7 @@
 //! position among the declared agents. Agents past `MAX_AGENTS`, and options past `MAX_OPTIONS`,
 //! keep working from the settings file but are not shown on the page.
 
-use std::{
-    collections::{HashMap, HashSet},
-    sync::OnceLock,
-};
+use std::{collections::HashMap, sync::OnceLock};
 
 use agent_chat_settings_content::{
     AgentChatAgentContent, AgentChatSettingsContent, AgentPermissionDefault,
@@ -14,7 +11,7 @@ use agent_chat_settings_content::{
 use gpui::{App, BorrowAppContext as _, ClipboardItem, FontWeight, Global, SharedString, Task};
 use serde_json::Value;
 use settings::{SettingsContent, SettingsStore};
-use ui::{AgentBadge, StatusPill, StatusTone, Tooltip, prelude::*};
+use ui::{AgentBadge, StatusPill, StatusTone, prelude::*};
 
 use crate::{SettingField, SettingItem, SettingsFieldMetadata, SettingsPageItem, USER};
 
@@ -54,7 +51,6 @@ pub(crate) struct AgentProviders {
     results: HashMap<SharedString, AgentCheckReport>,
     pending: HashMap<SharedString, Task<()>>,
     selected_provider: Option<SharedString>,
-    expanded_install_guides: HashSet<SharedString>,
 }
 
 impl Global for AgentProviders {}
@@ -65,16 +61,12 @@ pub fn set_agent_providers(
     cx: &mut App,
 ) {
     let selected_provider = registered.first().map(|provider| provider.id.clone());
-    cx.set_global(workspace::welcome::WelcomeAgents(|cx| {
-        render_availability(cx).into_any_element()
-    }));
     cx.set_global(AgentProviders {
         registered,
         check,
         results: HashMap::new(),
         pending: HashMap::new(),
         selected_provider,
-        expanded_install_guides: HashSet::new(),
     });
 }
 
@@ -102,18 +94,6 @@ impl AgentProviders {
             .as_ref()
             .and_then(|id| self.registered.iter().find(|provider| &provider.id == id))
             .or_else(|| self.registered.first())
-    }
-
-    fn toggle_install_guide(id: SharedString, cx: &mut App) {
-        if cx.try_global::<Self>().is_none() {
-            return;
-        }
-        cx.update_global::<Self, _>(|providers, cx| {
-            if !providers.expanded_install_guides.remove(&id) {
-                providers.expanded_install_guides.insert(id);
-            }
-            cx.refresh_windows();
-        });
     }
 
     fn check(id: SharedString, cx: &mut App) {
@@ -191,65 +171,6 @@ fn status_pill_spec(
     }
 }
 
-fn shorten_executable_path(path: &str) -> String {
-    const MAX_LENGTH: usize = 32;
-    if path.len() <= MAX_LENGTH {
-        return path.to_string();
-    }
-    let segments: Vec<&str> = path
-        .split(['/', '\\'])
-        .filter(|segment| !segment.is_empty())
-        .collect();
-    if segments.len() >= 2 {
-        let parent = segments[segments.len() - 2];
-        let file = segments[segments.len() - 1];
-        format!("…/{parent}/{file}")
-    } else if let Some(file) = segments.last() {
-        format!("…/{file}")
-    } else {
-        path.to_string()
-    }
-}
-
-fn format_provider_subtitle(
-    provider: &AgentProviderMetadata,
-    report: Option<&AgentCheckReport>,
-    checking: bool,
-) -> SharedString {
-    if checking {
-        return ui_text::text!("Checking local CLI…");
-    }
-    match report.map(|report| report.availability) {
-        None => provider
-            .install_hint
-            .clone()
-            .unwrap_or_else(|| ui_text::text!("Not checked")),
-        Some(AgentAvailability::ExecutableFound) => {
-            let version = report
-                .and_then(|report| report.binary_version.as_deref())
-                .filter(|version| !version.is_empty());
-            let short_path = report
-                .and_then(|report| report.executable_path.as_deref())
-                .filter(|path| !path.is_empty())
-                .map(shorten_executable_path);
-            match (version, short_path) {
-                (Some(version), Some(path)) => format!("{version} · {path}").into(),
-                (Some(version), None) => version.to_string().into(),
-                (None, Some(path)) => path.into(),
-                (None, None) => ui_text::text!("CLI found · sign-in unverified"),
-            }
-        }
-        Some(AgentAvailability::MissingExecutable) => provider
-            .install_hint
-            .clone()
-            .unwrap_or_else(|| ui_text::text!("CLI not found on PATH")),
-        Some(AgentAvailability::NotVerified) => {
-            ui_text::text!("Adapter registered · sign-in unverified")
-        }
-        Some(AgentAvailability::Unregistered) => ui_text::text!("Adapter unavailable"),
-    }
-}
-
 fn format_selector_status(report: Option<&AgentCheckReport>, checking: bool) -> SharedString {
     if checking {
         return ui_text::text!("Checking…");
@@ -283,209 +204,6 @@ fn unavailable_declarations(providers: &AgentProviders) -> Vec<SharedString> {
         })
         .map(|declaration| ui_text::SharedString::new_static(declaration.display_name))
         .collect()
-}
-
-pub(crate) fn render_availability(cx: &App) -> impl IntoElement {
-    let Some(providers) = cx.try_global::<AgentProviders>() else {
-        return v_flex().child(Label::new(ui_text::text!(
-            "Provider availability is unverified."
-        )));
-    };
-
-    let colors = cx.theme().colors();
-    let unavailable = unavailable_declarations(providers);
-
-    v_flex()
-        .gap_2p5()
-        .child(
-            Label::new(ui_text::text!(
-                "Moon uses your local agents. Check each CLI here or skip this step and start coding."
-            ))
-            .size(LabelSize::Small)
-            .color(Color::Muted),
-        )
-        .when(providers.registered.is_empty(), |container| {
-            container.child(Label::new(ui_text::text!("No agent adapters are registered.")))
-        })
-        .children(providers.registered.iter().map(|provider| {
-            let id = provider.id.clone();
-            let checking = providers.pending.contains_key(&id);
-            let report = providers.results.get(&id);
-            let availability = report.map(|report| report.availability);
-            let subtitle = format_provider_subtitle(provider, report, checking);
-            let (pill_tone, pill_label) = status_pill_spec(availability, checking);
-            let is_missing = availability == Some(AgentAvailability::MissingExecutable);
-            let has_install_info =
-                provider.install_command.is_some() || provider.install_hint.is_some();
-            let install_expanded = providers.expanded_install_guides.contains(&id);
-
-            v_flex()
-                .w_full()
-                .px_3()
-                .py_2()
-                .gap_2()
-                .rounded_lg()
-                .border_1()
-                .border_color(colors.border_variant)
-                .bg(colors.elevated_surface_background)
-                .child(
-                    h_flex()
-                        .w_full()
-                        .justify_between()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            h_flex()
-                                .min_w_0()
-                                .flex_1()
-                                .items_center()
-                                .gap_2p5()
-                                .child(
-                                    AgentBadge::new(provider.display_name.clone())
-                                        .size(px(30.))
-                                        .icon(provider.icon)
-                                        .brand_rgb(provider.brand_rgb),
-                                )
-                                .child(
-                                    v_flex()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .child(
-                                            Label::new(provider.display_name.clone())
-                                                .weight(FontWeight::MEDIUM)
-                                                .truncate(),
-                                        )
-                                        .child(
-                                            Label::new(subtitle)
-                                                .buffer_font(cx)
-                                                .size(LabelSize::XSmall)
-                                                .color(Color::Muted)
-                                                .truncate(),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_none()
-                                .items_center()
-                                .gap_2()
-                                .child(StatusPill::new(pill_label).tone(pill_tone))
-                                .child(
-                                    Button::new(
-                                        ("check-agent-availability".into(), id.clone()),
-                                        ui_text::text!("Check"),
-                                    )
-                                    .style(ButtonStyle::OutlinedGhost)
-                                    .tab_index(0_isize)
-                                    .disabled(checking)
-                                    .on_click({
-                                        let id = id.clone();
-                                        move |_, _, cx| AgentProviders::check(id.clone(), cx)
-                                    }),
-                                ),
-                        ),
-                )
-                .when(is_missing && has_install_info, |card| {
-                    let toggle_icon = if install_expanded {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    };
-                    card.child(
-                        v_flex()
-                            .w_full()
-                            .pt_1p5()
-                            .gap_1p5()
-                            .border_t_1()
-                            .border_color(colors.border_variant)
-                            .child(
-                                h_flex()
-                                    .id(("toggle-install-guide".into(), id.clone()))
-                                    .cursor_pointer()
-                                    .items_center()
-                                    .gap_1()
-                                    .on_click({
-                                        let id = id.clone();
-                                        move |_, _, cx| {
-                                            AgentProviders::toggle_install_guide(id.clone(), cx);
-                                        }
-                                    })
-                                    .child(
-                                        Icon::new(toggle_icon)
-                                            .size(IconSize::XSmall)
-                                            .color(Color::Muted),
-                                    )
-                                    .child(
-                                        Label::new(ui_text::text!("How to install"))
-                                            .size(LabelSize::XSmall)
-                                            .color(Color::Muted),
-                                    ),
-                            )
-                            .when(install_expanded, |section| {
-                                section
-                                    .when_some(provider.install_hint.clone(), |section, hint| {
-                                        section.child(
-                                            Label::new(hint)
-                                                .size(LabelSize::XSmall)
-                                                .color(Color::Muted),
-                                        )
-                                    })
-                                    .when_some(
-                                        provider.install_command.clone(),
-                                        |section, command| {
-                                            let command_to_copy = command.to_string();
-                                            section.child(
-                                                h_flex()
-                                                    .w_full()
-                                                    .justify_between()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .px_2()
-                                                    .py_1()
-                                                    .rounded_sm()
-                                                    .bg(colors.surface_background)
-                                                    .border_1()
-                                                    .border_color(colors.border_variant)
-                                                    .child(
-                                                        Label::new(command)
-                                                            .buffer_font(cx)
-                                                            .size(LabelSize::XSmall)
-                                                            .truncate(),
-                                                    )
-                                                    .child(
-                                                        IconButton::new(
-                                                            (
-                                                                "copy-install-command".into(),
-                                                                id.clone(),
-                                                            ),
-                                                            IconName::Copy,
-                                                        )
-                                                        .icon_size(IconSize::XSmall)
-                                                        .tooltip(Tooltip::text(ui_text::text!(
-                                                            "Copy install command"
-                                                        )))
-                                                        .on_click(move |_, _, cx| {
-                                                            cx.write_to_clipboard(
-                                                                ClipboardItem::new_string(
-                                                                    command_to_copy.clone(),
-                                                                ),
-                                                            );
-                                                        }),
-                                                    ),
-                                            )
-                                        },
-                                    )
-                            }),
-                    )
-                })
-        }))
-        .children(unavailable.into_iter().map(|name| {
-            v_flex().child(Label::new(name)).child(
-                Label::new(availability_text(Some(AgentAvailability::Unregistered), false))
-                    .size(LabelSize::Small)
-                    .color(Color::Muted),
-            )
-        }))
 }
 
 pub(crate) fn render_agents_overview(cx: &App) -> impl IntoElement {
@@ -1527,64 +1245,19 @@ mod tests {
                     .map(|provider| provider.id.as_ref()),
                 Some("codex")
             );
-
-            AgentProviders::toggle_install_guide("codex".into(), cx);
-            assert!(
-                cx.global::<AgentProviders>()
-                    .expanded_install_guides
-                    .contains("codex")
-            );
-            AgentProviders::toggle_install_guide("codex".into(), cx);
-            assert!(
-                !cx.global::<AgentProviders>()
-                    .expanded_install_guides
-                    .contains("codex")
-            );
         });
     }
 
     #[test]
     fn formats_subtitles_and_truthful_status_labels() {
-        let provider = AgentProviderMetadata {
-            id: "claude-code".into(),
-            display_name: "Claude Code".into(),
-            icon: Some(IconName::AgentClaude),
-            brand_rgb: Some(0xD97757),
-            install_hint: Some("Install Claude Code CLI".into()),
-            install_command: Some("npm install -g @anthropic-ai/claude-code".into()),
-        };
-
-        assert_eq!(
-            shorten_executable_path("/usr/local/bin/claude"),
-            "/usr/local/bin/claude"
-        );
-        assert_eq!(
-            shorten_executable_path("/Users/someone/.local/share/mise/shims/claude"),
-            "…/shims/claude"
-        );
-
         let found_report = AgentCheckReport {
             availability: AgentAvailability::ExecutableFound,
             executable_path: Some("/Users/someone/.local/share/mise/shims/claude".into()),
             binary_version: Some("2.1.0".into()),
         };
         assert_eq!(
-            format_provider_subtitle(&provider, Some(&found_report), false),
-            "2.1.0 · …/shims/claude"
-        );
-        assert_eq!(
             format_selector_status(Some(&found_report), false),
             "2.1.0 · CLI found"
-        );
-
-        let missing_report = AgentCheckReport {
-            availability: AgentAvailability::MissingExecutable,
-            executable_path: None,
-            binary_version: None,
-        };
-        assert_eq!(
-            format_provider_subtitle(&provider, Some(&missing_report), false),
-            "Install Claude Code CLI"
         );
 
         assert_eq!(
